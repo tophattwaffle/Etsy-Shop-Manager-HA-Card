@@ -86,3 +86,20 @@ answered several personalization questions, each answer gets its own box, colore
 Starting with card v4.1.0, local replacement orders created in Etsy Shop Manager (`is_replacement: true`) show a
 `Replacement` badge beside the buyer's name, link to the original Etsy order (`replaces_receipt_id`) when tapped, and
 sync their Made checkboxes and To make counts with the app like any other open order.
+
+### Notifications card
+
+Starting with card v4.4.0 (requires integration 0.7.0 or later), the same bundle also registers
+`custom:etsy-shop-manager-notifications-card`, which displays active visual alerts from
+`sensor.etsy_shop_manager_notifications`, links directly to the relevant order or listing in Etsy Shop Manager, and
+lets you dismiss individual alerts or clear all. Alerts marked `Until resolved` (such as orders whose BOM still needs
+sub-item picking) reappear on the next sweep until resolved in the app.
+
+```yaml
+type: custom:etsy-shop-manager-notifications-card
+entity: sensor.etsy_shop_manager_notifications
+```
+
+Options: `title` (default `"Notifications"`), `max_items` (default `20`), `compact` (default `false`),
+`show_dismiss` (default `true`), `hide_when_empty` (default `false`), `app_url` (override link base URL), `events`
+(filter list), and `severities` (filter list).

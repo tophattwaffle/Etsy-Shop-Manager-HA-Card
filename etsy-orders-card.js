@@ -1,4 +1,21 @@
-// etsy-orders-card v4.3.0 — open Etsy orders as order cards, most urgent first.
+// etsy-orders-card v4.4.0 — open Etsy orders & notifications cards for Home Assistant.
+//
+// Provides two custom Lovelace cards:
+//   1. `custom:etsy-orders-card` — open Etsy orders as order cards, most urgent first.
+//   2. `custom:etsy-shop-manager-notifications-card` — active visual notifications
+//      from `sensor.etsy_shop_manager_notifications` (integration 0.7.0+), with
+//      dismiss / clear-all buttons and direct links back into Etsy Shop Manager.
+//
+// Notifications card config:
+//   entity:          notification sensor entity (default "sensor.etsy_shop_manager_notifications")
+//   title:           card heading (default "Notifications")
+//   max_items:       maximum notifications to show (default 20)
+//   compact:         compact layout with smaller thumbnails and inline actions (default false)
+//   show_dismiss:    show individual Dismiss and Clear all buttons (default true)
+//   hide_when_empty: hide the card when there are no matching active notifications (default false)
+//   app_url:         optional override for Etsy Shop Manager base URL (defaults to sensor's app_url)
+//   events:          optional list of event names to include (e.g. ["OrderBomNeedsPick"])
+//   severities:      optional list of severities to include (e.g. ["warning", "critical"])
 //
 // Reads the `open_orders` / `total_items_needed` attributes of the Etsy Shop
 // Manager integration's open-order sensors. The card wears the app's "Warm
@@ -739,4 +756,290 @@ window.customCards.push({
   type: "etsy-orders-card",
   name: "Etsy Orders",
   description: "Open Etsy orders as order cards with thumbnails, variations, personalization and ship-by urgency.",
+});
+
+const relTime = (ts) => {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+};
+
+const SEV_LABELS = { info: "Info", success: "Success", warning: "Warning", critical: "Critical" };
+
+class EtsyNotificationsCard extends HTMLElement {
+  setConfig(config) {
+    this._config = {
+      entity: "sensor.etsy_shop_manager_notifications",
+      title: "Notifications",
+      max_items: 20,
+      compact: false,
+      show_dismiss: true,
+      hide_when_empty: false,
+      app_url: null,
+      events: null,
+      severities: null,
+      ...config,
+    };
+    this._pendingDismiss = new Map();
+    this._signature = null;
+    if (this._hass) this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    const st = this._config ? hass.states[this._config.entity] : null;
+    const items = st?.attributes?.notifications || [];
+    const idsSig = Array.isArray(items) ? items.map((n) => `${n.id}:${n.updated_at_ts}`).join(",") : "";
+    const sig = st ? `${st.last_updated}|${st.state}|${idsSig}` : "missing";
+    if (sig !== this._signature) {
+      this._signature = sig;
+      if (this._pendingDismiss?.size && Array.isArray(items)) {
+        const byId = new Map(items.map((n) => [Number(n.id), Number(n.updated_at_ts || 0)]));
+        for (const [id, dismissedTs] of this._pendingDismiss) {
+          if (!byId.has(id) || byId.get(id) > dismissedTs) this._pendingDismiss.delete(id);
+        }
+      }
+      this._render();
+    }
+  }
+
+  getCardSize() {
+    if (this._config?.hide_when_empty && this._visibleCount === 0) return 0;
+    return this._visibleCount ? Math.min(8, 2 + this._visibleCount) : 2;
+  }
+
+  getGridOptions() {
+    return { columns: 12, rows: "auto" };
+  }
+
+  connectedCallback() {
+    if (typeof document !== "undefined" && !document.querySelector("link[data-etsy-orders-card-font]")) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = FONT_URL;
+      link.dataset.etsyOrdersCardFont = "";
+      document.head.appendChild(link);
+    }
+    this._timer = setInterval(() => this._render(), 60000);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._timer);
+  }
+
+  _resolveActionUrl(actionUrl, appUrl) {
+    if (!actionUrl) return null;
+    const raw = String(actionUrl).trim();
+    if (!raw) return null;
+    if (/^https?:\/\//i.test(raw)) return raw;
+    const base = String(this._config.app_url || appUrl || "").trim().replace(/\/+$/, "");
+    if (!base) return null;
+    return `${base}/${raw.replace(/^\/+/, "")}`;
+  }
+
+  _filteredItems(rawItems) {
+    const events = Array.isArray(this._config.events) && this._config.events.length
+      ? new Set(this._config.events.map((e) => String(e).toLowerCase()))
+      : null;
+    const severities = Array.isArray(this._config.severities) && this._config.severities.length
+      ? new Set(this._config.severities.map((s) => String(s).toLowerCase()))
+      : null;
+    const maxItems = Math.max(1, Number(this._config.max_items) || 20);
+    return rawItems
+      .filter((n) => !this._pendingDismiss.has(Number(n.id)))
+      .filter((n) => !events || events.has(String(n.event || "").toLowerCase()))
+      .filter((n) => !severities || severities.has(String(n.severity || "").toLowerCase()))
+      .slice(0, maxItems);
+  }
+
+  _onClick(e) {
+    const clearBtn = e.composedPath().find((el) => el.classList?.contains("clear-all-btn"));
+    if (clearBtn) {
+      e.preventDefault();
+      const entries = (this._currentItems || [])
+        .map((n) => [Number(n.id), Number(n.updated_at_ts || 0)])
+        .filter(([id]) => Number.isFinite(id));
+      for (const [id, ts] of entries) this._pendingDismiss.set(id, ts);
+      this._render();
+      this._hass.callService("etsy_shop_manager", "dismiss_all_notifications", {}).catch((err) => {
+        for (const [id] of entries) this._pendingDismiss.delete(id);
+        this._render();
+        this.dispatchEvent(new CustomEvent("hass-notification", {
+          detail: { message: `Couldn't clear notifications: ${err?.message || err}` }, bubbles: true, composed: true,
+        }));
+      });
+      return;
+    }
+
+    const dismissBtn = e.composedPath().find((el) => el.classList?.contains("dismiss-btn"));
+    if (!dismissBtn) return;
+    e.preventDefault();
+    const id = Number(dismissBtn.dataset.id);
+    if (!Number.isFinite(id)) return;
+    const item = (this._currentItems || []).find((n) => Number(n.id) === id);
+    this._pendingDismiss.set(id, Number(item?.updated_at_ts || 0));
+    this._render();
+    this._hass.callService("etsy_shop_manager", "dismiss_notification", { notification_id: id }).catch((err) => {
+      this._pendingDismiss.delete(id);
+      this._render();
+      this.dispatchEvent(new CustomEvent("hass-notification", {
+        detail: { message: `Couldn't dismiss notification: ${err?.message || err}` }, bubbles: true, composed: true,
+      }));
+    });
+  }
+
+  _renderItem(n, appUrl) {
+    const sev = ["info", "success", "warning", "critical"].includes(String(n.severity).toLowerCase())
+      ? String(n.severity).toLowerCase()
+      : "info";
+    const openUrl = this._resolveActionUrl(n.action_url, appUrl);
+    const dismissTitle = n.reappears_until_resolved ? "Dismiss (returns until resolved)" : "Dismiss";
+    const tags = [
+      `<span class="tag">${esc(SEV_LABELS[sev] || "Info")}</span>`,
+      n.category ? `<span class="tag">${esc(n.category)}</span>` : "",
+      n.shop_name ? `<span class="tag">${esc(n.shop_name)}</span>` : "",
+      Number(n.occurrence_count) > 1 ? `<span class="tag">×${Number(n.occurrence_count)}</span>` : "",
+      n.reappears_until_resolved ? `<span class="tag">Until resolved</span>` : "",
+    ].filter(Boolean).join("");
+
+    return `
+      <article class="notif sev-${sev}">
+        ${n.image_url ? `<div class="thumb-wrap"><img class="thumb" src="${esc(n.image_url)}" alt="" loading="lazy"></div>` : ""}
+        <div class="body">
+          <div class="meta">
+            <span class="dot" aria-hidden="true"></span>
+            ${tags}
+            <span class="time">${esc(relTime(n.updated_at_ts))}</span>
+          </div>
+          <div class="notif-title">${esc(n.title)}</div>
+          <div class="notif-msg">${esc(n.message)}</div>
+          ${!this._config.compact && openUrl ? `<div class="foot"><a class="open-btn" href="${esc(openUrl)}" target="_blank" rel="noopener noreferrer">Open ↗</a></div>` : ""}
+        </div>
+        <div class="actions">
+          ${this._config.compact && openUrl ? `<a class="icon-btn" href="${esc(openUrl)}" target="_blank" rel="noopener noreferrer" title="Open in Etsy Shop Manager" aria-label="${esc(`Open ${n.title}`)}">↗</a>` : ""}
+          ${this._config.show_dismiss ? `<button type="button" class="icon-btn dismiss-btn" data-id="${esc(n.id)}" title="${esc(dismissTitle)}" aria-label="${esc(`Dismiss ${n.title}`)}">✕</button>` : ""}
+        </div>
+      </article>
+    `;
+  }
+
+  _render() {
+    if (!this._hass || !this._config) return;
+    if (!this.shadowRoot) {
+      this.attachShadow({ mode: "open" });
+      this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
+    }
+
+    const st = this._hass.states[this._config.entity];
+    if (!st || st.state === "unavailable" || st.state === "unknown") {
+      this.hidden = false;
+      this._visibleCount = 0;
+      this.shadowRoot.innerHTML = `
+        <style>
+          ha-card { --wn-page: #1b1a18; --wn-paper: #232220; --wn-line-soft: #34322f; --wn-secondary: #c4bfb5;
+                    padding: 16px; background: var(--wn-page); color: var(--wn-secondary); border: 1px solid var(--wn-line-soft);
+                    border-radius: 14px; font-family: Figtree, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; font-size: 14px; }
+        </style>
+        <ha-card>Notifications unavailable (${esc(this._config.entity)}).</ha-card>`;
+      return;
+    }
+
+    const attrs = st.attributes || {};
+    const rawItems = Array.isArray(attrs.notifications) ? attrs.notifications : [];
+    const items = this._filteredItems(rawItems);
+    this._currentItems = items;
+    this._visibleCount = items.length;
+
+    if (this._config.hide_when_empty && items.length === 0) {
+      this.hidden = true;
+      this.shadowRoot.innerHTML = "";
+      return;
+    }
+    this.hidden = false;
+
+    const appUrl = attrs.app_url || "";
+    const activeCount = items.length;
+    const criticalCount = items.filter((n) => String(n.severity).toLowerCase() === "critical").length;
+    const warningCount = items.filter((n) => String(n.severity).toLowerCase() === "warning").length;
+    const colors = attrs.colors || {};
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        ha-card {
+          --wn-page: #1b1a18; --wn-paper: #232220; --wn-raised: #2c2b28; --wn-line: #3a3835; --wn-line-soft: #34322f;
+          --wn-ink: #f1efe9; --wn-secondary: #c4bfb5; --wn-muted: #a29d93;
+          --notif-info: ${esc(colors.info || "#5aa2ee")};
+          --notif-success: ${esc(colors.success || "#5cc98d")};
+          --notif-warning: ${esc(colors.warning || "#e5a13a")};
+          --notif-critical: ${esc(colors.critical || "#ef6b5b")};
+          padding: 16px; display: flex; flex-direction: column; gap: 12px; background: var(--wn-page); color: var(--wn-ink);
+          border: 1px solid var(--wn-line-soft); border-radius: 14px;
+          font-family: Figtree, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        }
+        ha-card.compact { padding: 12px; gap: 10px; }
+        .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+        .head-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+        .card-title { font-size: 16px; font-weight: 600; color: var(--wn-ink); margin-right: 4px; }
+        .tag { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 11px; font-size: 12px;
+               font-weight: 500; white-space: nowrap; background: var(--wn-raised); color: var(--wn-secondary); }
+        .tag.critical { background: color-mix(in srgb, var(--notif-critical) 22%, transparent); color: var(--notif-critical); }
+        .tag.warning { background: color-mix(in srgb, var(--notif-warning) 22%, transparent); color: var(--notif-warning); }
+        .clear-all-btn { height: 28px; padding: 0 12px; border-radius: 14px; border: 1px solid var(--wn-line); background: var(--wn-paper);
+                         color: var(--wn-ink); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
+        .clear-all-btn:hover { background: var(--wn-raised); }
+        .empty { padding: 18px 12px; text-align: center; border: 1px dashed var(--wn-line); border-radius: 10px; color: var(--wn-secondary); font-size: 13px; }
+        .list { display: flex; flex-direction: column; gap: 8px; }
+        .notif { --notif-accent: var(--notif-info); display: flex; align-items: flex-start; gap: 12px; padding: 12px; border-radius: 12px;
+                 background: color-mix(in srgb, var(--notif-accent) 6%, var(--wn-paper));
+                 border: 1px solid color-mix(in srgb, var(--notif-accent) 42%, var(--wn-line-soft)); }
+        ha-card.compact .notif { padding: 10px; gap: 10px; }
+        .notif.sev-info { --notif-accent: var(--notif-info); }
+        .notif.sev-success { --notif-accent: var(--notif-success); }
+        .notif.sev-warning { --notif-accent: var(--notif-warning); }
+        .notif.sev-critical { --notif-accent: var(--notif-critical); }
+        .thumb-wrap { flex: none; width: 56px; height: 56px; border-radius: 8px; overflow: hidden; background: var(--wn-raised); border: 1px solid var(--wn-line-soft); }
+        ha-card.compact .thumb-wrap { width: 44px; height: 44px; }
+        .thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+        .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--notif-accent); flex: none; }
+        .time { margin-left: auto; font-size: 12px; color: var(--wn-muted); white-space: nowrap; }
+        .notif-title { font-size: 14px; font-weight: 600; color: var(--wn-ink); overflow-wrap: anywhere; }
+        .notif-msg { font-size: 13px; color: var(--wn-secondary); line-height: 1.4; overflow-wrap: anywhere; }
+        .foot { margin-top: 4px; }
+        .open-btn { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 11px; border-radius: 14px;
+                    border: 1px solid var(--wn-line); background: var(--wn-paper); color: var(--wn-ink); text-decoration: none;
+                    font-size: 12px; font-weight: 500; }
+        .open-btn:hover { background: var(--wn-raised); }
+        .actions { display: flex; flex-direction: column; gap: 4px; flex: none; }
+        .icon-btn { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%;
+                    border: 0; background: none; color: var(--wn-secondary); text-decoration: none; font: inherit; font-size: 14px; cursor: pointer; }
+        .icon-btn:hover { background: var(--wn-raised); color: var(--wn-ink); }
+        .clear-all-btn:focus-visible, .open-btn:focus-visible, .icon-btn:focus-visible { outline: 2px solid var(--wn-ink); outline-offset: 1px; }
+      </style>
+      <ha-card class="${this._config.compact ? "compact" : ""}">
+        <div class="head">
+          <div class="head-left">
+            ${this._config.title ? `<span class="card-title">${esc(this._config.title)}</span>` : ""}
+            <span class="tag">${activeCount} active</span>
+            ${criticalCount > 0 ? `<span class="tag critical">${criticalCount} critical</span>` : ""}
+            ${warningCount > 0 ? `<span class="tag warning">${warningCount} warning</span>` : ""}
+          </div>
+          ${this._config.show_dismiss && activeCount > 0 ? `<button type="button" class="clear-all-btn">Clear all</button>` : ""}
+        </div>
+        ${items.length === 0
+          ? `<div class="empty">All caught up. Active alerts appear here when orders or stock need attention.</div>`
+          : `<div class="list">${items.map((n) => this._renderItem(n, appUrl)).join("")}</div>`}
+      </ha-card>`;
+  }
+}
+
+customElements.define("etsy-shop-manager-notifications-card", EtsyNotificationsCard);
+window.customCards.push({
+  type: "etsy-shop-manager-notifications-card",
+  name: "Etsy Shop Manager Notifications",
+  description: "Active notifications from Etsy Shop Manager with direct links and dismiss actions.",
 });
